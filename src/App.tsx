@@ -3,6 +3,7 @@ import type { Application, AppStatus, ParsedJD, Settings } from './types'
 import { STATUS_ORDER, TERMINAL_STATUSES, isDue, todayStr } from './types'
 import ListView from './views/ListView'
 import KanbanView from './views/KanbanView'
+import StatsView from './views/StatsView'
 import DetailPanel from './components/DetailPanel'
 import ApplicationForm from './components/ApplicationForm'
 import SettingsDialog from './components/SettingsDialog'
@@ -45,14 +46,14 @@ function parsedToDraft(d: ParsedJD, imagePath: string): Partial<Application> {
     skills: d.skills,
     highlights: d.highlights,
     jdImages: [imagePath],
-    appliedAt: new Date().toISOString().slice(0, 10),
+    appliedAt: todayStr(),
   }
 }
 
 export default function App() {
   const [apps, setApps] = useState<Application[]>([])
   const [loading, setLoading] = useState(true)
-  const [view, setView] = useState<'list' | 'kanban'>('list')
+  const [view, setView] = useState<'list' | 'kanban' | 'stats'>('list')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<string>('')
   const [sourceFilter, setSourceFilter] = useState<string>('')
@@ -106,16 +107,19 @@ export default function App() {
       if (!file) return
 
       setPasteBusy('正在保存截图…')
+      let savedPath = ''
       try {
         const b64 = bufToBase64(await file.arrayBuffer())
         const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')
-        const savedPath = await window.api.savePastedImage(b64, ext)
+        savedPath = await window.api.savePastedImage(b64, ext)
 
         setPasteBusy('正在用 AI 解析截图…（本地推理约 30–60 秒）')
         const res = await window.api.parseJD({ imagePaths: [savedPath] })
 
         setPasteBusy('')
         if (!res.ok || !res.data) {
+          // 解析失败：清掉刚落盘的截图，避免留下孤儿文件
+          await window.api.deleteImage(savedPath).catch(() => false)
           showToast(`图片解析失败：${res.error ?? '未知错误'}。可点「+ 新建记录」手动填写。`)
           return
         }
@@ -124,6 +128,7 @@ export default function App() {
         showToast('截图解析完成，请核对后保存')
       } catch (err: any) {
         setPasteBusy('')
+        if (savedPath) await window.api.deleteImage(savedPath).catch(() => false)
         showToast(`处理粘贴的图片失败：${err?.message ?? err}`)
       }
     }
@@ -346,6 +351,13 @@ export default function App() {
           >
             看板
           </button>
+          <button
+            type="button"
+            className={view === 'stats' ? 'active' : ''}
+            onClick={() => setView('stats')}
+          >
+            统计
+          </button>
         </div>
 
         <div className="toolbar-right">
@@ -456,13 +468,15 @@ export default function App() {
               onOpen={(a) => setSelectedId(a.id)}
               onChangeStatus={handleChangeStatus}
             />
-          ) : (
+          ) : view === 'kanban' ? (
             <KanbanView
               apps={filtered}
               dueIds={dueIds}
               onOpen={(a) => setSelectedId(a.id)}
               onChangeStatus={handleChangeStatus}
             />
+          ) : (
+            <StatsView apps={filtered} />
           )}
         </main>
 
@@ -488,6 +502,7 @@ export default function App() {
               onDelete={() => handleDelete(selected.id)}
               onChangeStatus={handleChangeStatus}
               onFollowUpDone={() => handleFollowUpDone(selected.id)}
+              showToast={showToast}
             />
           </>
         )}
@@ -500,7 +515,13 @@ export default function App() {
           settings={settings}
           busy={busy}
           onSave={handleSave}
-          onCancel={() => {
+          onCancel={async () => {
+            // 取消新建时，如果预填里带着粘贴落盘的截图，顺手清理孤儿文件
+            if (editing === 'new' && prefill?.jdImages?.length) {
+              for (const p of prefill.jdImages) {
+                await window.api.deleteImage(p).catch(() => false)
+              }
+            }
             setEditing(null)
             setPrefill(null)
           }}

@@ -24,6 +24,7 @@ const api: RendererApi = {
   readImageDataUrl: (p: string) => ipcRenderer.invoke('fs:readImageDataUrl', p),
   savePastedImage: (dataBase64: string, ext: string) =>
     ipcRenderer.invoke('fs:savePastedImage', dataBase64, ext),
+  deleteImage: (p: string) => ipcRenderer.invoke('fs:deleteImage', p),
 }
 
 contextBridge.exposeInMainWorld('api', api)

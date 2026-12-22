@@ -42,6 +42,16 @@ export interface StatusChange {
   note?: string
 }
 
+/** 一次「已完成跟进」的记录 */
+export interface FollowUpEntry {
+  /** 标记已跟进的时间（ISO） */
+  doneAt: string
+  /** 当时的阶段 */
+  status: AppStatus
+  /** 顺延后的下次跟进日期（YYYY-MM-DD），可能为空 */
+  nextAt: string
+}
+
 /** 一条投递记录 */
 export interface Application {
   id: string
@@ -70,6 +80,10 @@ export interface Application {
   resumeVersion: string
   coverLetter: string
   followUpAt: string
+  /** 用户主动清空跟进日期后置为 true：不再自动补算/提醒 */
+  followUpDisabled: boolean
+  /** 历次「已完成跟进」记录 */
+  followUpHistory: FollowUpEntry[]
   notes: string
   tags: string[]
   aiMatchScore: number | null
@@ -163,8 +177,19 @@ export interface RendererApi {
   }) => Promise<ParseResult>
   checkOllama: () => Promise<OllamaStatus>
   pickImages: () => Promise<string[]>
-  openPath: (p: string) => Promise<void>
+  /** 打开链接（http/https 用系统浏览器）或本地文件；成功返回空串，失败返回错误信息 */
+  openPath: (p: string) => Promise<string>
   readImageDataUrl: (p: string) => Promise<string | null>
   /** 把渲染层粘贴进来的图片（base64）存到数据目录，返回文件路径 */
   savePastedImage: (dataBase64: string, ext: string) => Promise<string>
+  /** 删除数据目录 images/ 下的图片文件（用于清理解析失败留下的孤儿图） */
+  deleteImage: (p: string) => Promise<boolean>
+}
+
+/** JSON 导出包（version 2 起附带 images：文件名 → data URL，换机迁移不丢截图） */
+export interface ExportBundle {
+  version: number
+  exportedAt: string
+  applications: Application[]
+  images?: Record<string, string>
 }

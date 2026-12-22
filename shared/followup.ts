@@ -131,10 +131,11 @@ export function isFollowUpDue(followUpAt: string, today: string = todayStr()): b
  * 不提醒的阶段一律返回 false（导入的旧数据可能同时有终态和残留的跟进日期）。
  */
 export function isDue(
-  app: Pick<Application, 'followUpAt' | 'status'>,
+  app: { followUpAt: string; status: AppStatus; followUpDisabled?: boolean },
   override?: Record<string, number> | null,
   today: string = todayStr(),
 ): boolean {
+  if (app.followUpDisabled) return false
   if ((followUpDaysMap(override)[app.status] ?? 0) <= 0) return false
   return isFollowUpDue(app.followUpAt, today)
 }

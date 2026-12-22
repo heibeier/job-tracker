@@ -11,6 +11,8 @@ import crypto from 'node:crypto'
 import type {
   Application,
   AppStatus,
+  ExportBundle,
+  FollowUpEntry,
   NewApplication,
   Settings,
   StatusChange,
@@ -79,6 +81,16 @@ export function normalize(raw: any): Application {
         }))
     : []
 
+  const followUpHistory: FollowUpEntry[] = Array.isArray(raw?.followUpHistory)
+    ? raw.followUpHistory
+        .filter((h: any) => h && isStatus(h.status))
+        .map((h: any) => ({
+          doneAt: str(h.doneAt, now),
+          status: h.status,
+          nextAt: str(h.nextAt),
+        }))
+    : []
+
   return {
     id: str(raw?.id) || crypto.randomUUID(),
     company: str(raw?.company),
@@ -105,6 +117,8 @@ export function normalize(raw: any): Application {
     resumeVersion: str(raw?.resumeVersion),
     coverLetter: str(raw?.coverLetter),
     followUpAt: str(raw?.followUpAt),
+    followUpDisabled: raw?.followUpDisabled === true,
+    followUpHistory,
     notes: str(raw?.notes),
     tags: strArray(raw?.tags),
     aiMatchScore:
@@ -167,8 +181,13 @@ export function createApp(input: NewApplication): Application {
   // 初始状态写入历史，时间线才有起点
   base.statusHistory = [{ status: base.status, changedAt: now }]
   // 建档即进入第一个阶段 → 按该阶段间隔落地一个具体的跟进日期
-  // （用户在建档表单里明确填了跟进日期就用他的）
-  base.followUpAt = base.followUpAt || computeFollowUpAt(base.appliedAt, base.status, getSettings().followUpDays)
+  // （用户在建档表单里明确填了跟进日期就用他的；明确清空则保持关闭）
+  if (base.followUpDisabled) {
+    base.followUpAt = ''
+  } else {
+    base.followUpAt =
+      base.followUpAt || computeFollowUpAt(base.appliedAt, base.status, getSettings().followUpDays)
+  }
 
   const list = loadApps()
   list.push(base)
@@ -197,19 +216,37 @@ export function updateApp(id: string, patch: Partial<Application>): Application 
   }
 
   /**
-   * 跟进日期：只有「进入新阶段」才自动重算，从今天起算。
-   * patch 里显式给了 followUpAt（用户在表单里手改过）就完全尊重他的值，
-   * 包括显式清空 —— 那样这条就不再提醒。
+   * 跟进日期规则（顺序重要）：
+   * 1. 显式关闭提醒（用户清空日期）→ 不再提醒，启动补算也会跳过
+   * 2. patch 显式给了 followUpAt → 完全尊重（包括空串 = 关闭）
+   * 3. 状态变了 → 按新阶段间隔从今天起算
+   * 4. 修正了投递日期且从未改过状态 → 从新投递日期重算
+   * 5. 其它情况保留原值
    */
-  if (patch.followUpAt !== undefined) {
+  if (patch.followUpDisabled === true) {
+    next.followUpAt = ''
+    next.followUpDisabled = true
+  } else if (patch.followUpAt !== undefined) {
     next.followUpAt = patch.followUpAt
+    next.followUpDisabled = patch.followUpAt === ''
   } else if (statusChanged) {
+    next.followUpDisabled = false
     next.followUpAt = computeFollowUpAt(todayStr(), next.status, getSettings().followUpDays)
+  } else if (
+    patch.appliedAt !== undefined &&
+    prev.statusHistory.length <= 1 &&
+    !next.followUpDisabled
+  ) {
+    next.followUpAt = computeFollowUpAt(next.appliedAt, next.status, getSettings().followUpDays)
   } else {
-    next.followUpAt = prev.followUpAt
+    next.followUpDisabled = prev.followUpDisabled
+    next.followUpAt = prev.followUpDisabled ? '' : prev.followUpAt
   }
 
   list[idx] = next
+  // 编辑时移除的截图：仅当没有其它记录再引用时才删文件（避免误删共用图）
+  const removedImages = prev.jdImages.filter((p) => !next.jdImages.includes(p))
+  if (removedImages.length > 0) cleanupUnreferencedImages(list, removedImages)
   persist(list)
   return next
 }
@@ -226,7 +263,16 @@ export function completeFollowUp(id: string): Application {
   const days = followUpDaysMap(getSettings().followUpDays)[target.status] ?? 0
   if (days <= 0) return target
 
-  return updateApp(id, { followUpAt: addDays(todayStr(), days) })
+  const nextAt = addDays(todayStr(), days)
+  const entry: FollowUpEntry = {
+    doneAt: new Date().toISOString(),
+    status: target.status,
+    nextAt,
+  }
+  return updateApp(id, {
+    followUpAt: nextAt,
+    followUpHistory: [...target.followUpHistory, entry],
+  })
 }
 
 /**
@@ -241,7 +287,8 @@ export function backfillFollowUp(): number {
   let filled = 0
 
   for (const app of list) {
-    if (app.followUpAt) continue
+    // 已有日期、或用户主动关闭了提醒 → 都不动
+    if (app.followUpAt || app.followUpDisabled) continue
     const next = computeFollowUpAt(stageStartDate(app), app.status, override)
     if (next) {
       app.followUpAt = next
@@ -253,29 +300,89 @@ export function backfillFollowUp(): number {
   return filled
 }
 
+/** 只允许删除数据目录 images/ 里的文件，避免误删用户自己的图片 */
+function isManagedImage(file: string): boolean {
+  try {
+    return path.dirname(path.resolve(file)) === path.resolve(imagesDir())
+  } catch {
+    return false
+  }
+}
+
+/** 删除数据目录 images/ 下的图片（用于清理粘贴解析失败/取消新建留下的孤儿图） */
+export function deleteImage(file: string): boolean {
+  try {
+    if (!isManagedImage(file)) return false
+    if (!fs.existsSync(file)) return false
+    fs.unlinkSync(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 清掉一批图片中不再被任何记录引用的文件（引用计数保护共用图） */
+function cleanupUnreferencedImages(remaining: Application[], candidates: string[]): void {
+  const stillUsed = new Set<string>()
+  for (const a of remaining) {
+    for (const p of a.jdImages) stillUsed.add(path.resolve(p))
+  }
+  for (const p of new Set(candidates)) {
+    if (stillUsed.has(path.resolve(p))) continue
+    if (isManagedImage(p)) deleteImage(p)
+  }
+}
+
 export function removeApp(id: string): void {
   const list = loadApps()
   const target = list.find((a) => a.id === id)
-  // 顺手清理该记录独占的截图文件
-  if (target) {
-    for (const p of target.jdImages) {
+  const remaining = list.filter((a) => a.id !== id)
+  // 只清理没有其它记录再引用的截图文件
+  if (target) cleanupUnreferencedImages(remaining, target.jdImages)
+  persist(remaining)
+}
+
+function imageMime(ext: string): string {
+  const e = ext.toLowerCase()
+  if (e === 'jpg' || e === 'jpeg') return 'image/jpeg'
+  if (e === 'webp') return 'image/webp'
+  if (e === 'gif') return 'image/gif'
+  if (e === 'bmp') return 'image/bmp'
+  return 'image/png'
+}
+
+function baseName(p: string): string {
+  return p.replace(/\\/g, '/').split('/').pop() || ''
+}
+
+/**
+ * 导出为 JSON 字符串。
+ * version 2 起把引用的截图以 data URL 内嵌进 images（文件名 → data URL），
+ * 换机 / 换用户名后导入也能把截图恢复出来。
+ */
+export function exportJson(): string {
+  const applications = loadApps()
+  const images: Record<string, string> = {}
+  for (const a of applications) {
+    for (const p of a.jdImages) {
+      const name = baseName(p)
+      if (!name || images[name]) continue
       try {
-        if (fs.existsSync(p)) fs.unlinkSync(p)
+        if (!fs.existsSync(p)) continue
+        const ext = path.extname(p).slice(1) || 'png'
+        images[name] = `data:${imageMime(ext)};base64,${fs.readFileSync(p).toString('base64')}`
       } catch {
-        /* 忽略清理失败 */
+        /* 单张读不到就跳过，不影响导出文字数据 */
       }
     }
   }
-  persist(list.filter((a) => a.id !== id))
-}
-
-/** 导出为 JSON 字符串 */
-export function exportJson(): string {
-  return JSON.stringify(
-    { version: 1, exportedAt: new Date().toISOString(), applications: loadApps() },
-    null,
-    2,
-  )
+  const bundle: ExportBundle = {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    applications,
+    ...(Object.keys(images).length > 0 ? { images } : {}),
+  }
+  return JSON.stringify(bundle, null, 2)
 }
 
 /**
@@ -283,6 +390,9 @@ export function exportJson(): string {
  * merge  —— 按 id 合并（同 id 覆盖，新 id 追加）
  * replace —— 整体替换
  * 返回导入后的记录总数。
+ *
+ * 兼容 version 1（没有 images 字段）和顶层数组格式；
+ * 带 images 时把图片写回数据目录，并把 jdImages 重映射到新文件路径。
  */
 export function importJson(json: string, mode: 'merge' | 'replace'): number {
   const parsed = JSON.parse(json)
@@ -291,18 +401,53 @@ export function importJson(json: string, mode: 'merge' | 'replace'): number {
     : Array.isArray(parsed?.applications)
       ? parsed.applications
       : []
-  const normalized = incoming.map(normalize)
+
+  // 先把导出包里的图片落盘（只处理合法 data URL）
+  const imageMap = new Map<string, string>()
+  const rawImages = parsed?.images
+  if (rawImages && typeof rawImages === 'object' && !Array.isArray(rawImages)) {
+    for (const [rawName, value] of Object.entries(rawImages)) {
+      if (typeof value !== 'string') continue
+      const m = /^data:image\/([a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(value)
+      if (!m) continue
+      const ext =
+        m[1].toLowerCase() === 'jpeg'
+          ? 'jpg'
+          : m[1].toLowerCase().replace(/[^a-z0-9]/g, '') || 'png'
+      const name = baseName(rawName)
+      if (!name) continue
+      try {
+        const dest = path.join(imagesDir(), `${crypto.randomUUID()}.${ext}`)
+        fs.writeFileSync(dest, Buffer.from(m[2], 'base64'))
+        imageMap.set(name, dest)
+      } catch {
+        /* 单张图片恢复失败不影响其它数据 */
+      }
+    }
+  }
+
+  const normalized = incoming.map((raw) => {
+    const app = normalize(raw)
+    if (imageMap.size > 0) {
+      app.jdImages = app.jdImages.map((p) => imageMap.get(baseName(p)) ?? p)
+    }
+    return app
+  })
+
+  const previous = loadApps()
+  const previousImages = previous.flatMap((a) => a.jdImages)
 
   if (mode === 'replace') {
     persist(normalized)
+    cleanupUnreferencedImages(normalized, previousImages)
     return normalized.length
   }
 
-  const list = loadApps()
-  const byId = new Map(list.map((a) => [a.id, a]))
+  const byId = new Map(previous.map((a) => [a.id, a]))
   for (const item of normalized) byId.set(item.id, item)
   const merged = [...byId.values()]
   persist(merged)
+  cleanupUnreferencedImages(merged, previousImages)
   return merged.length
 }
 

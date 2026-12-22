@@ -69,7 +69,8 @@ export default function ApplicationForm({
 
   const [jdText, setJdText] = useState(initial?.jdText ?? '')
   const [jdImages, setJdImages] = useState<string[]>(initial?.jdImages ?? [])
-  const [thumbs, setThumbs] = useState<string[]>([])
+  /** 缩略图带上对应的原路径，避免缺图时按下标删错 */
+  const [thumbs, setThumbs] = useState<{ path: string; url: string }[]>([])
 
   const [responsibilities, setResponsibilities] = useState(toLines(initial?.responsibilities ?? []))
   const [requirements, setRequirements] = useState(toLines(initial?.requirements ?? []))
@@ -99,7 +100,21 @@ export default function ApplicationForm({
    */
   const followUpPreview = useMemo(() => {
     const interval = followUpDaysMap(settings?.followUpDays)[status] ?? 0
-    if (interval <= 0) return { interval, date: '', due: false }
+
+    // 用户手动改过跟进日期：预览以他填的为准
+    if (followUpEdited) {
+      if (!followUpAt) {
+        return { mode: 'manual-empty' as const, interval, date: '', due: false }
+      }
+      return {
+        mode: 'manual' as const,
+        interval,
+        date: followUpAt,
+        due: isFollowUpDue(followUpAt),
+      }
+    }
+
+    if (interval <= 0) return { mode: 'none' as const, interval, date: '', due: false }
 
     const history = initial?.statusHistory ?? []
     const changedInForm = isEdit && status !== initial?.status
@@ -110,19 +125,19 @@ export default function ApplicationForm({
         : appliedAt || todayStr()
 
     const date = addDays(start, interval)
-    return { interval, date, due: isFollowUpDue(date) }
-  }, [status, appliedAt, settings, isEdit, initial])
+    return { mode: 'auto' as const, interval, date, due: isFollowUpDue(date) }
+  }, [status, appliedAt, settings, isEdit, initial, followUpEdited, followUpAt])
 
-  // 已有截图的缩略图
+  // 已有截图的缩略图（只收录能成功读到的，但携带原路径，删除时按路径删）
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const urls: string[] = []
+      const items: { path: string; url: string }[] = []
       for (const p of jdImages) {
         const u = await window.api.readImageDataUrl(p)
-        if (u) urls.push(u)
+        if (u) items.push({ path: p, url: u })
       }
-      if (!cancelled) setThumbs(urls)
+      if (!cancelled) setThumbs(items)
     })()
     return () => {
       cancelled = true
@@ -134,8 +149,8 @@ export default function ApplicationForm({
     if (picked.length > 0) setJdImages((prev) => [...prev, ...picked])
   }
 
-  function removeImage(idx: number) {
-    setJdImages((prev) => prev.filter((_, i) => i !== idx))
+  function removeImage(path: string) {
+    setJdImages((prev) => prev.filter((p) => p !== path))
   }
 
   /** 调用本地模型解析 JD，并把结果填进表单 */
@@ -206,7 +221,7 @@ export default function ApplicationForm({
       resumeVersion,
       // 只有用户亲手改过跟进日期才提交；否则交给主进程按阶段自动算，
       // 这样改状态时它会跟着重算，而不是被这里带过去的旧值钉死
-      ...(followUpEdited ? { followUpAt } : {}),
+      ...(followUpEdited ? { followUpAt, followUpDisabled: followUpAt === '' } : {}),
       jobUrl,
       tags: tagsText
         .split(/[,，]/)
@@ -260,7 +275,17 @@ export default function ApplicationForm({
               <span className="date-weekday">{appliedAt ? weekdayOf(appliedAt) : ''}</span>
             </div>
 
-            {followUpPreview.interval > 0 ? (
+            {followUpPreview.mode === 'manual-empty' ? (
+              <div className="followup-preview muted">
+                已手动清空跟进日期：本记录不提醒（改状态后会重新按阶段计算）
+              </div>
+            ) : followUpPreview.mode === 'manual' ? (
+              <div className={`followup-preview ${followUpPreview.due ? 'due' : ''}`}>
+                {followUpPreview.due ? '⏰ ' : '📅 '}
+                已手动指定跟进日期：<strong>{followUpPreview.date}</strong>
+                {followUpPreview.due && <span className="due-tag">已到期</span>}
+              </div>
+            ) : followUpPreview.mode === 'auto' ? (
               <div className={`followup-preview ${followUpPreview.due ? 'due' : ''}`}>
                 {followUpPreview.due ? '⏰ ' : '📅 '}
                 按「{status}」阶段 {followUpPreview.interval} 天算，将在{' '}
@@ -359,7 +384,11 @@ export default function ApplicationForm({
                   }}
                 />
                 <small className="hint">
-                  {followUpEdited ? '已手动指定，改状态前都按这个日期提醒' : '留空则按阶段自动计算'}
+                  {followUpEdited
+                    ? followUpAt
+                      ? '已手动指定，改状态前都按这个日期提醒'
+                      : '已清空：不提醒，改状态后会重新自动计算'
+                    : '留空则按阶段自动计算'}
                 </small>
               </label>
             </div>
@@ -395,10 +424,10 @@ export default function ApplicationForm({
             <div className="field">
               <span>JD 截图</span>
               <div className="img-row">
-                {thumbs.map((u, i) => (
-                  <div className="img-thumb" key={i}>
-                    <img src={u} alt={`截图 ${i + 1}`} />
-                    <button type="button" onClick={() => removeImage(i)} title="移除">
+                {thumbs.map((t, i) => (
+                  <div className="img-thumb" key={t.path}>
+                    <img src={t.url} alt={`截图 ${i + 1}`} />
+                    <button type="button" onClick={() => removeImage(t.path)} title="移除">
                       ✕
                     </button>
                   </div>

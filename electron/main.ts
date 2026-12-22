@@ -3,6 +3,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import * as store from './store'
 import { parseJD, checkOllama } from './ai'
+import { todayStr } from '../shared/followup'
 import type { Application, NewApplication, Settings } from '../shared/types'
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL
@@ -89,7 +90,7 @@ function registerIpc(): void {
   ipcMain.handle('data:export', async () => {
     const { canceled, filePath } = await dialog.showSaveDialog({
       title: '导出投递记录',
-      defaultPath: `投递记录-${new Date().toISOString().slice(0, 10)}.json`,
+      defaultPath: `投递记录-${todayStr()}.json`,
       filters: [
         { name: 'JSON', extensions: ['json'] },
         { name: 'CSV', extensions: ['csv'] },
@@ -138,12 +139,26 @@ function registerIpc(): void {
     return store.importImages(filePaths)
   })
 
-  ipcMain.handle('shell:openPath', (_e, p: string) => shell.openPath(p))
+  ipcMain.handle('shell:openPath', async (_e, p: string) => {
+    const target = String(p ?? '').trim()
+    if (!target) return '链接为空'
+    // http(s) 链接必须用系统默认浏览器打开；本地路径才用 openPath
+    if (/^https?:\/\//i.test(target)) {
+      try {
+        await shell.openExternal(target)
+        return ''
+      } catch (err: any) {
+        return String(err?.message ?? err)
+      }
+    }
+    return shell.openPath(target)
+  })
   ipcMain.handle('fs:readImageDataUrl', (_e, p: string) => toDataUrl(p))
   // 支持在搜索框 / 任意位置 Ctrl+V 粘贴截图：剪贴板图片没有磁盘路径，先落盘
   ipcMain.handle('fs:savePastedImage', (_e, dataBase64: string, ext: string) =>
     store.savePastedImage(dataBase64, ext),
   )
+  ipcMain.handle('fs:deleteImage', (_e, p: string) => store.deleteImage(p))
 }
 
 /** 简易 CSV 导出（按逗号转义） */

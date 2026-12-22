@@ -5,3 +5,6 @@ release/
 .testdata/
 .dsh-vision-router/
 *.log
+
+# 测试临时数据/截图
+tests/.tmp/

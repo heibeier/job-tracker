@@ -9,7 +9,6 @@
  *  3. 思考内容可能写在 message.thinking 字段 —— 必要时从那里也抠一次。
  */
 import fs from 'node:fs'
-import path from 'node:path'
 import type { OllamaStatus, ParseResult, ParsedJD, Settings } from '../shared/types'
 import { getSettings } from './store'
 
@@ -198,8 +197,10 @@ export async function parseJD(payload: {
   let numPredict = settings.numPredict
   let lastRaw = ''
   let lastError = ''
+  let attemptsUsed = 0
 
   for (let attempt = 1; attempt <= 3; attempt++) {
+    attemptsUsed = attempt
     try {
       const { content, thinking } = await callOllama({
         settings,
@@ -242,7 +243,7 @@ export async function parseJD(payload: {
     ok: false,
     error: lastError || '解析失败',
     raw: lastRaw.slice(0, 4000),
-    attempts: 3,
+    attempts: attemptsUsed,
   }
 }
 
@@ -261,14 +262,4 @@ export async function checkOllama(url: string): Promise<OllamaStatus> {
   } catch (err: any) {
     return { ok: false, models: [], error: String(err?.message ?? err) }
   }
-}
-
-/** 供调试：导出提示词原文 */
-export function systemPrompt(): string {
-  return JD_SYSTEM_PROMPT
-}
-
-/** 占位，保持 path 引用（用于未来的路径规范化） */
-export function normalizeImagePath(p: string): string {
-  return path.normalize(p)
 }

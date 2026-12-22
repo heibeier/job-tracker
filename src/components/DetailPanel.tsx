@@ -13,6 +13,7 @@ interface Props {
   onDelete: () => void
   onChangeStatus: (id: string, s: AppStatus) => void
   onFollowUpDone: () => void
+  showToast: (msg: string) => void
 }
 
 function fmt(iso: string): string {
@@ -61,6 +62,7 @@ export default function DetailPanel({
   onDelete,
   onChangeStatus,
   onFollowUpDone,
+  showToast,
 }: Props) {
   const [images, setImages] = useState<string[]>([])
   const [zoom, setZoom] = useState<string | null>(null)
@@ -114,6 +116,15 @@ export default function DetailPanel({
             删除
           </button>
         </div>
+
+        {app.followUpDisabled && !app.followUpAt && (
+          <div className="followup-bar muted">
+            <div className="fb-text">
+              📅 已关闭跟进提醒
+              <span className="fb-sub">可在编辑里重新填写跟进日期，或改状态后自动恢复</span>
+            </div>
+          </div>
+        )}
 
         {/* 跟进提醒：到点了就顶在详情最上面 */}
         {app.followUpAt && (
@@ -235,7 +246,9 @@ export default function DetailPanel({
                 href="#"
                 onClick={(e) => {
                   e.preventDefault()
-                  void window.api.openPath(app.jobUrl)
+                  void window.api.openPath(app.jobUrl).then((err) => {
+                    if (err) showToast(`打开链接失败：${err}`)
+                  })
                 }}
               >
                 {app.jobUrl}
@@ -252,6 +265,24 @@ export default function DetailPanel({
                     <span className={`dot status-${h.status}`} />
                     <span className="tl-status">{h.status}</span>
                     <span className="tl-time">{fmt(h.changedAt)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {app.followUpHistory.length > 0 && (
+            <div className="d-block">
+              <div className="d-label">跟进记录</div>
+              <div className="timeline">
+                {app.followUpHistory.map((h, i) => (
+                  <div className="tl-item" key={i}>
+                    <span className={`dot status-${h.status}`} />
+                    <span className="tl-status">已跟进 · {h.status}</span>
+                    <span className="tl-time">
+                      {fmt(h.doneAt)}
+                      {h.nextAt ? ` → ${h.nextAt}` : ''}
+                    </span>
                   </div>
                 ))}
               </div>
